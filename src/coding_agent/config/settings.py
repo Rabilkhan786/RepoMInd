@@ -137,6 +137,25 @@ def _reject_security_weakening(global_cfg: AppConfig, project_data: dict[str, An
                 raise ConfigError(
                     "Project config cannot remove global permissions.deny_globs entries."
                 )
+        if "allowed_executables" in project_perms:
+            raw_exes = project_perms["allowed_executables"]
+            if not isinstance(raw_exes, (list, tuple)):
+                raise ConfigError("Project config permissions.allowed_executables must be a list.")
+
+            def _norm_exe(val: object) -> str:
+                s = str(val).strip().lower()
+                return s[:-4] if s.endswith(".exe") else s
+
+            proposed_exes = {_norm_exe(e) for e in raw_exes}
+            global_exes = {_norm_exe(e) for e in global_cfg.permissions.allowed_executables}
+            if proposed_exes - global_exes:
+                raise ConfigError(
+                    "Project config cannot expand global permissions.allowed_executables."
+                )
+        if "docker_image" in project_perms:
+            proposed_img = str(project_perms["docker_image"]).strip()
+            if proposed_img != global_cfg.permissions.docker_image:
+                raise ConfigError("Project config cannot override global permissions.docker_image.")
 
     project_workspace = project_data.get("workspace")
     if isinstance(project_workspace, dict) and "ignored_dirs" in project_workspace:

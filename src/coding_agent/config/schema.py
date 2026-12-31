@@ -16,6 +16,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 AgentMode = Literal["ask", "plan", "build"]
 PolicyAction = Literal["allow", "ask", "deny"]
 
+DEFAULT_ALLOWED_EXECUTABLES: tuple[str, ...] = (
+    "pytest",
+    "ruff",
+    "mypy",
+    "python",
+    "python3",
+    "uv",
+    "git",
+)
+DEFAULT_DOCKER_IMAGE = "python:3.12-alpine"
+
 DEFAULT_DENY_GLOBS: tuple[str, ...] = (
     ".env",
     ".env.*",
@@ -88,6 +99,8 @@ class PermissionsConfig(BaseModel):
     allow_outside_workspace: bool = False
     allow_trusted_host_commands: bool = False
     deny_globs: tuple[str, ...] = DEFAULT_DENY_GLOBS
+    allowed_executables: tuple[str, ...] = DEFAULT_ALLOWED_EXECUTABLES
+    docker_image: str = DEFAULT_DOCKER_IMAGE
 
 
 class CommandsConfig(BaseModel):
@@ -133,6 +146,7 @@ class SecretSettings(BaseSettings):
     gemini_api_key: SecretStr | None = None
     groq_api_key: SecretStr | None = None
     openrouter_api_key: SecretStr | None = None
+    ollama_api_key: SecretStr | None = None
     tavily_api_key: SecretStr | None = None
     sourcegraph_token: SecretStr | None = None
 
@@ -144,5 +158,6 @@ class SecretSettings(BaseSettings):
             "gemini": self.google_api_key or self.gemini_api_key,
             "groq": self.groq_api_key,
             "openrouter": self.openrouter_api_key,
+            "ollama-cloud": self.ollama_api_key,
         }
         return [name for name, secret in checks.items() if secret is not None]

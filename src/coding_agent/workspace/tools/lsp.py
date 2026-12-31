@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -252,7 +252,10 @@ async def _execute_lsp_tool(
                 deny_globs=deny_globs,
                 ignored_dirs=ignored_dirs,
             )
-            client.diagnostics.pop(str(target.resolve(strict=False)), None)
+            resolved_key = str(target.resolve(strict=False))
+            client.diagnostics.pop(resolved_key, None)
+            if hasattr(client, "diagnostic_versions"):
+                client.diagnostic_versions.pop(resolved_key, None)
             await client.sync_document(target, text)
             output = await operation(client, target, text)
         else:
@@ -276,6 +279,129 @@ async def _execute_lsp_tool(
             result=output,
         )
     return output
+
+
+async def _await_diagnostics(
+    client: LspClient,
+    target: Path,
+    *,
+    relative_path: str,
+    wait_seconds: float,
+    expected_version: int | None = None,
+) -> list[Any]:
+    """Wait briefly for ``textDocument/publishDiagnostics`` matching ``expected_version``.
+
+    Rejects versioned diagnostics older than ``expected_version``. Publications
+    that omit the optional LSP ``version`` field are accepted without claiming
+    freshness guarantees.
+    """
+    resolved_key = str(target.resolve(strict=False))
+    deadline = asyncio.get_running_loop().time() + max(0.0, wait_seconds)
+    version_map = getattr(client, "diagnostic_versions", None)
+    while True:
+        if resolved_key in client.diagnostics:
+            if expected_version is None or not isinstance(version_map, dict):
+                return client.get_diagnostics(target)
+            pub_version = version_map.get(resolved_key)
+            if pub_version is None or pub_version >= expected_version:
+                return client.get_diagnostics(target)
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise LspError(
+                f"No diagnostics published for '{relative_path}' within {wait_seconds}s."
+            )
+        await asyncio.sleep(min(_DEFAULT_POLL_INTERVAL_SECONDS, remaining))
+
+
+async def collect_post_edit_diagnostics(
+    *,
+    workspace_root: Path,
+    relative_paths: Sequence[str],
+    client_manager: LspClientManager | None,
+    language_servers: dict[str, LanguageServerSpec] | None = None,
+    permissions: PermissionsConfig | None = None,
+    ignored_dirs: tuple[str, ...] = DEFAULT_IGNORED_DIRS,
+    diagnostics_wait_seconds: float = 0.5,
+) -> str:
+    """Sync modified workspace files with their configured LSP and return a bounded summary.
+
+    Enforces workspace containment, ``deny_globs``, and ``ignored_dirs`` via
+    ``_validate_target_path``. Errors or missing language servers are reported
+    as short non-fatal notes so a saved edit is never falsely marked failed.
+    """
+    if client_manager is None or not relative_paths:
+        return ""
+    servers = language_servers if language_servers is not None else DEFAULT_LANGUAGE_SERVERS
+    deny_globs = permissions.deny_globs if permissions is not None else DEFAULT_DENY_GLOBS
+    sections: list[str] = []
+    seen: set[str] = set()
+    for raw_path in relative_paths:
+        if raw_path in seen:
+            continue
+        seen.add(raw_path)
+        canonical_root, target, path_error, _denied = _validate_target_path(
+            workspace_root,
+            raw_path,
+            permissions,
+            ignored_dirs=ignored_dirs,
+        )
+        if path_error is not None or canonical_root is None or target is None:
+            continue
+        spec = _resolve_server_spec(target, servers)
+        if spec is None:
+            continue
+        try:
+            text = target.read_text(encoding="utf-8")
+            client = await client_manager.get_client(
+                spec=spec,
+                workspace_root=canonical_root,
+                deny_globs=deny_globs,
+                ignored_dirs=ignored_dirs,
+            )
+            resolved_key = str(target.resolve(strict=False))
+            client.diagnostics.pop(resolved_key, None)
+            version_map = getattr(client, "diagnostic_versions", None)
+            if isinstance(version_map, dict):
+                version_map.pop(resolved_key, None)
+            sync_ver = await client.sync_document(target, text)
+            expected_version = (
+                sync_ver
+                if isinstance(sync_ver, int)
+                else (
+                    client.get_document_version(target)
+                    if hasattr(client, "get_document_version")
+                    else None
+                )
+            )
+            diags = await _await_diagnostics(
+                client,
+                target,
+                relative_path=raw_path,
+                wait_seconds=diagnostics_wait_seconds,
+                expected_version=expected_version,
+            )
+            pub_version = version_map.get(resolved_key) if isinstance(version_map, dict) else None
+            unversioned_note = (
+                " (unversioned LSP response; freshness not guaranteed)"
+                if expected_version is not None
+                and isinstance(version_map, dict)
+                and pub_version is None
+                else ""
+            )
+        except LspUnavailableError as exc:
+            sections.append(f"{raw_path}: LSP unavailable ({exc})")
+            continue
+        except (LspError, OSError, UnicodeDecodeError) as exc:
+            sections.append(f"{raw_path}: LSP diagnostics unavailable ({exc})")
+            continue
+        if not diags:
+            sections.append(f"{raw_path}: no issues reported.{unversioned_note}")
+        else:
+            sections.append(f"{raw_path}:{unversioned_note}\n{_format_json_bounded(diags)}")
+    combined = "\n".join(sections)
+    if len(combined) > _MAX_OUTPUT_CHARS:
+        return f"{combined[:_MAX_OUTPUT_CHARS]}\n... [truncated]"
+    return combined
 
 
 def build_lsp_tools(
@@ -308,16 +434,19 @@ def build_lsp_tools(
         """Open a workspace file in its configured language server and return diagnostics."""
 
         async def _op(client: LspClient, target: Path, _text: str) -> str:
-            resolved_key = str(target.resolve(strict=False))
-            deadline = asyncio.get_running_loop().time() + wait_seconds
-            while resolved_key not in client.diagnostics:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise LspError(
-                        f"No diagnostics published for '{relative_path}' within {wait_seconds}s."
-                    )
-                await asyncio.sleep(min(_DEFAULT_POLL_INTERVAL_SECONDS, remaining))
-            return _format_json_bounded(client.get_diagnostics(target))
+            expected_version = (
+                client.get_document_version(target)
+                if hasattr(client, "get_document_version")
+                else None
+            )
+            diags = await _await_diagnostics(
+                client,
+                target,
+                relative_path=relative_path,
+                wait_seconds=wait_seconds,
+                expected_version=expected_version,
+            )
+            return _format_json_bounded(diags)
 
         return await _execute_lsp_tool(
             tool_name="get_diagnostics",

@@ -16,6 +16,7 @@ Connects the primary agent graph to:
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +27,7 @@ from deepagents.middleware.subagents import SubAgent
 from langchain.agents import create_agent
 from langchain.tools import ToolRuntime
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import BaseTool, tool
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -57,7 +58,12 @@ from coding_agent.workspace.tools import (
     build_lsp_tools,
     build_workspace_backend,
 )
+from coding_agent.workspace.tools.commands import (
+    build_read_tool_output_tool,
+    cleanup_session_background_processes,
+)
 from coding_agent.workspace.tools.external import DEFAULT_SOURCEGRAPH_URL
+from coding_agent.workspace.tools.lsp import collect_post_edit_diagnostics
 
 
 @dataclass(frozen=True)
@@ -220,15 +226,28 @@ def build_coder_agent(
             tavily_api_key=tavily_api_key,
             transport=http_transport,
         ),
+        *([build_read_tool_output_tool(receipts=receipts)] if receipts is not None else []),
         *extra_tools,
     ]
     if mode == "build" and permissions is not None and receipts is not None and history is not None:
+
+        async def _post_edit_diagnostics(ws_root: Path, changed_paths: Sequence[str]) -> str:
+            return await collect_post_edit_diagnostics(
+                workspace_root=ws_root,
+                relative_paths=changed_paths,
+                client_manager=lsp_client_manager,
+                language_servers=language_servers,
+                permissions=permissions,
+                ignored_dirs=ignored_dirs,
+            )
+
         tools.extend(
             build_filesystem_tools(
                 permissions=permissions,
                 receipts=receipts,
                 history=history,
                 ignored_dirs=ignored_dirs,
+                post_edit_hook=_post_edit_diagnostics if lsp_client_manager is not None else None,
             )
         )
         tools.extend(
@@ -274,6 +293,7 @@ def build_coder_agent(
             mode=mode,
             workspace_root=workspace_root,
             memories=memory_lines,
+            permissions=permissions,
             deny_globs=effective_deny_globs,
             ignored_dirs=ignored_dirs,
         ),
@@ -283,44 +303,178 @@ def build_coder_agent(
     )
 
 
-def _classify_verification_status(tool_events: Sequence[tuple[str, str]]) -> str:
+def _normalize_command_key(args: dict[str, Any]) -> str:
+    """Build a canonical key for ``run_command`` applying default ``relative_cwd``."""
+    raw_cmd = args.get("command")
+    cmd = [str(part) for part in raw_cmd] if isinstance(raw_cmd, (list, tuple)) else [str(raw_cmd)]
+    normalized = {
+        "command": cmd,
+        "relative_cwd": str(args.get("relative_cwd") or "."),
+    }
+    return json.dumps(normalized, sort_keys=True)
+
+
+def _record_run_command_keys(msg: AIMessage, call_keys_by_id: dict[str, str]) -> None:
+    """Record canonical ``run_command`` argument keys from an AI message's tool calls."""
+    for tc in getattr(msg, "tool_calls", None) or ():
+        if isinstance(tc, dict) and tc.get("name") == "run_command":
+            tc_id = tc.get("id")
+            tc_args = tc.get("args")
+            if isinstance(tc_id, str) and isinstance(tc_args, dict):
+                call_keys_by_id[tc_id] = _normalize_command_key(tc_args)
+
+
+def _parse_command_header(output: str) -> tuple[str | None, bool]:
+    """Parse ``status`` and ``env_limited`` strictly from the first-line header."""
+    header = output.splitlines()[0].strip() if output else ""
+    status: str | None = None
+    env_limited = False
+    for token in header.split():
+        if token.startswith("status="):
+            status = token.split("=", 1)[1].strip().lower()
+        elif token.startswith("env_limited="):
+            env_limited = token.split("=", 1)[1].strip().lower() == "true"
+    return status, env_limited
+
+
+_READONLY_GIT_SUBCOMMANDS: frozenset[str] = frozenset(
+    {"status", "diff", "log", "branch", "show", "rev-parse"}
+)
+
+
+def _is_discovery_command(command_key: str | None) -> bool:
+    """Return True for read-only discovery/version commands that do not verify behavior."""
+    if not command_key:
+        return False
+    try:
+        payload = json.loads(command_key)
+    except json.JSONDecodeError:
+        return False
+    raw_cmd = payload.get("command") if isinstance(payload, dict) else None
+    if not isinstance(raw_cmd, list) or not raw_cmd:
+        return False
+    exe = Path(str(raw_cmd[0])).name.lower()
+    if exe.endswith(".exe"):
+        exe = exe[:-4]
+    args = [str(part) for part in raw_cmd[1:]]
+    if (
+        len(args) == 1
+        and args[0] in {"--version", "-V"}
+        and exe
+        in {
+            "python",
+            "python3",
+            "pytest",
+            "ruff",
+            "mypy",
+            "uv",
+            "git",
+        }
+    ):
+        return True
+    return bool(
+        exe == "git" and args and (args == ["-v"] or args[0].lower() in _READONLY_GIT_SUBCOMMANDS)
+    )
+
+
+def _seed_current_run_evidence(
+    state_values: Any,
+) -> tuple[dict[str, str], list[tuple[str, str]], list[str | None]]:
+    """Seed command keys and current-run tool events from checkpointed state.
+
+    Only ``ToolMessage`` objects after the most recent ``HumanMessage`` are
+    included so unrelated earlier turns in the same thread never affect the
+    resumed run's verification status.
+    """
+    call_keys_by_id: dict[str, str] = {}
+    prior_events: list[tuple[str, str]] = []
+    prior_cmd_keys: list[str | None] = []
+    if not isinstance(state_values, dict):
+        return call_keys_by_id, prior_events, prior_cmd_keys
+    msgs = list(state_values.get("messages", ()) or ())
+    last_human_idx = -1
+    for idx, hist_msg in enumerate(msgs):
+        if isinstance(hist_msg, AIMessage):
+            _record_run_command_keys(hist_msg, call_keys_by_id)
+        elif isinstance(hist_msg, HumanMessage):
+            last_human_idx = idx
+    for hist_msg in msgs[last_human_idx + 1 :]:
+        if isinstance(hist_msg, ToolMessage):
+            prior_events.append((hist_msg.name or "tool", str(hist_msg.content)))
+            prior_cmd_keys.append(call_keys_by_id.get(hist_msg.tool_call_id or ""))
+    return call_keys_by_id, prior_events, prior_cmd_keys
+
+
+def _classify_verification_status(
+    tool_events: Sequence[tuple[str, str]],
+    command_keys: Sequence[str | None] | None = None,
+) -> str:
     """Derive deterministic verification status from observed tool outputs.
 
-    Returns ``"passed"``, ``"failed"``, ``"blocked"``, or ``"not_run"`` so an
-    LLM summary cannot mask failed, denied, or environment-blocked checks.
+    Tracks independent ``run_command`` checks separately so an unrelated
+    successful command cannot clear a prior failure or block. Rerunning the
+    same command key updates that check's outcome, while any successful file
+    mutation clears prior verification evidence.
     """
-    mutated = False
-    last_cmd_status: str | None = None
-    saw_blocked = False
-    for name, output in tool_events:
+    check_statuses: dict[str, str] = {}
+    for idx, (name, output) in enumerate(tool_events):
         if name in {"write_file", "edit_file", "apply_patch"} and not output.startswith(
-            ("ERROR:", "DENIED:", "REJECTED")
+            ("ERROR:", "DENIED:", "REJECTED", "UNAVAILABLE:", "BLOCKED:")
         ):
-            mutated = True
-            last_cmd_status = None
+            check_statuses.clear()
         elif name == "run_command":
-            if output.startswith(("DENIED:", "UNAVAILABLE:")) or (
-                "[env:" in output
-                or "libtk" in output.lower()
-                or "no module named '_tkinter'" in output.lower()
-            ):
-                saw_blocked = True
-                last_cmd_status = "blocked"
-            elif (
-                output.startswith("ERROR:")
-                or "status=failed" in output
-                or "status=uncertain" in output
-            ):
-                last_cmd_status = "failed"
-            elif "status=succeeded" in output:
-                last_cmd_status = "passed"
-    if last_cmd_status is not None:
-        return last_cmd_status
-    if saw_blocked:
-        return "blocked"
-    if mutated:
+            raw_key = (
+                command_keys[idx] if command_keys is not None and idx < len(command_keys) else None
+            )
+            key = raw_key if raw_key is not None else f"__unnamed_{idx}"
+            if output.startswith(("DENIED:", "UNAVAILABLE:", "BLOCKED:", "REJECTED")):
+                check_statuses[key] = "blocked"
+                continue
+            if output.startswith("ERROR:"):
+                check_statuses[key] = "failed"
+                continue
+            status, env_limited = _parse_command_header(output)
+            if env_limited:
+                check_statuses[key] = "blocked"
+            elif status in {"failed", "uncertain"}:
+                check_statuses[key] = "failed"
+            elif status == "succeeded":
+                if _is_discovery_command(raw_key):
+                    check_statuses.pop(key, None)
+                else:
+                    check_statuses[key] = "passed"
+            elif status in {"running", "cancelled"} and "process_id=" in output.splitlines()[0]:
+                # Background process lifecycle state is not proof of verification pass/block.
+                continue
+            else:
+                check_statuses[key] = "blocked"
+    if not check_statuses:
         return "not_run"
-    return "not_run"
+    if "failed" in check_statuses.values():
+        return "failed"
+    if "blocked" in check_statuses.values():
+        return "blocked"
+    return "passed"
+
+
+def _build_deterministic_summary(
+    tool_events: Sequence[tuple[str, str]],
+    *,
+    verification_status: str,
+    error: str,
+) -> str:
+    """Build a factual zero-LLM-call summary when a run stops before its final message."""
+    mutated = sum(
+        1
+        for name, out in tool_events
+        if name in {"write_file", "edit_file", "apply_patch"}
+        and not out.startswith(("ERROR:", "DENIED:", "REJECTED", "UNAVAILABLE:", "BLOCKED:"))
+    )
+    return (
+        f"Run stopped: {error}\n"
+        f"Observed tool calls: {len(tool_events)} (successful file edits: {mutated})\n"
+        f"Verification status: {verification_status}"
+    )
 
 
 def _extract_assistant_text(message: AIMessage) -> str:
@@ -392,6 +546,7 @@ async def run_agent_turn(
 
     assistant_chunks: list[str] = []
     tool_events: list[tuple[str, str]] = []
+    command_keys: list[str | None] = []
     pending_input: Any = {"messages": [{"role": "user", "content": effective_prompt}]}
 
     try:
@@ -401,6 +556,7 @@ async def run_agent_turn(
             graph_config=graph_config,
             runtime_context=runtime_context,
             tool_events=tool_events,
+            command_keys=command_keys,
             assistant_chunks=assistant_chunks,
             on_tool_event=on_tool_event,
             on_text_chunk=on_text_chunk,
@@ -417,8 +573,10 @@ async def run_agent_turn(
                 run=waiting_run,
                 assistant_text=assistant_chunks[-1] if assistant_chunks else "",
                 tool_events=tool_events,
+                verification_status=_classify_verification_status(tool_events, command_keys),
             )
     except asyncio.CancelledError:
+        await cleanup_session_background_processes(session_id, workspace_id=workspace_id)
         await _finalize_run_safely(
             sessions=sessions,
             claim=claim,
@@ -427,6 +585,7 @@ async def run_agent_turn(
         )
         raise
     except Exception as exc:
+        await cleanup_session_background_processes(session_id, workspace_id=workspace_id)
         err_text = f"{type(exc).__name__}: {exc}"
         failed_run = await _finalize_run_safely(
             sessions=sessions,
@@ -434,11 +593,23 @@ async def run_agent_turn(
             status="failed",
             error=err_text,
         )
+        verif_status = _classify_verification_status(tool_events, command_keys)
+        if assistant_chunks:
+            fallback_text = assistant_chunks[-1]
+        else:
+            fallback_text = _build_deterministic_summary(
+                tool_events,
+                verification_status=verif_status,
+                error=err_text,
+            )
+            if on_text_chunk is not None:
+                on_text_chunk(fallback_text)
         return TurnResult(
             run=failed_run,
-            assistant_text=assistant_chunks[-1] if assistant_chunks else "",
+            assistant_text=fallback_text,
             tool_events=tool_events,
             error=err_text,
+            verification_status=verif_status,
         )
     assistant_text = assistant_chunks[-1] if assistant_chunks else ""
 
@@ -461,7 +632,7 @@ async def run_agent_turn(
         run=completed_run,
         assistant_text=assistant_text,
         tool_events=tool_events,
-        verification_status=_classify_verification_status(tool_events),
+        verification_status=_classify_verification_status(tool_events, command_keys),
     )
 
 
@@ -500,6 +671,7 @@ async def resume_agent_turn(
     graph_config: RunnableConfig = {"configurable": {"thread_id": session_id}}
     assistant_chunks: list[str] = []
     tool_events: list[tuple[str, str]] = []
+    command_keys: list[str | None] = []
 
     try:
         state = await agent.aget_state(graph_config)
@@ -548,6 +720,11 @@ async def resume_agent_turn(
                 failed_run = await sessions.get_run(run_id)
                 assert failed_run is not None
                 return TurnResult(run=failed_run, assistant_text="", tool_events=[], error=msg)
+        seeded_call_keys, prior_events, prior_cmd_keys = _seed_current_run_evidence(
+            getattr(state, "values", None)
+        )
+        tool_events.extend(prior_events)
+        command_keys.extend(prior_cmd_keys)
         await sessions.transition_run(claim=claim, new_status="running")
         pending_input = _build_resume_command(pending_interrupts, on_interrupt)
         await _stream_agent_loop(
@@ -556,6 +733,8 @@ async def resume_agent_turn(
             graph_config=graph_config,
             runtime_context=runtime_context,
             tool_events=tool_events,
+            command_keys=command_keys,
+            initial_call_keys=seeded_call_keys,
             assistant_chunks=assistant_chunks,
             on_tool_event=on_tool_event,
             on_text_chunk=on_text_chunk,
@@ -572,20 +751,34 @@ async def resume_agent_turn(
                 message_id=f"{run_id}:assistant",
             )
     except asyncio.CancelledError:
+        await cleanup_session_background_processes(session_id, workspace_id=workspace_id)
         await _finalize_run_safely(
             sessions=sessions, claim=claim, status="cancelled", error="Resumed run cancelled."
         )
         raise
     except Exception as exc:
+        await cleanup_session_background_processes(session_id, workspace_id=workspace_id)
         err_text = f"{type(exc).__name__}: {exc}"
         failed_run = await _finalize_run_safely(
             sessions=sessions, claim=claim, status="failed", error=err_text
         )
+        verif_status = _classify_verification_status(tool_events, command_keys)
+        if assistant_chunks:
+            fallback_text = assistant_chunks[-1]
+        else:
+            fallback_text = _build_deterministic_summary(
+                tool_events,
+                verification_status=verif_status,
+                error=err_text,
+            )
+            if on_text_chunk is not None:
+                on_text_chunk(fallback_text)
         return TurnResult(
             run=failed_run,
-            assistant_text=assistant_chunks[-1] if assistant_chunks else "",
+            assistant_text=fallback_text,
             tool_events=tool_events,
             error=err_text,
+            verification_status=verif_status,
         )
 
     completed = await _finalize_run_safely(
@@ -595,7 +788,7 @@ async def resume_agent_turn(
         run=completed,
         assistant_text=assistant_chunks[-1] if assistant_chunks else "",
         tool_events=tool_events,
-        verification_status=_classify_verification_status(tool_events),
+        verification_status=_classify_verification_status(tool_events, command_keys),
     )
 
 
@@ -643,8 +836,11 @@ async def _stream_agent_loop(
     on_text_chunk: Callable[[str], None] | None,
     on_interrupt: Callable[[dict[str, Any]], str] | None,
     on_todos: Callable[[list[dict[str, Any]]], None] | None,
+    command_keys: list[str | None] | None = None,
+    initial_call_keys: dict[str, str] | None = None,
 ) -> str | None:
     """Stream graph updates across interrupts; return ``waiting_status`` if paused."""
+    call_keys_by_id: dict[str, str] = dict(initial_call_keys) if initial_call_keys else {}
     while True:
         interrupt_items: list[tuple[str | None, dict[str, Any]]] = []
         async for chunk in agent.astream(
@@ -676,9 +872,12 @@ async def _stream_agent_loop(
                     if isinstance(msg, ToolMessage):
                         event = (msg.name or "tool", str(msg.content))
                         tool_events.append(event)
+                        if command_keys is not None:
+                            command_keys.append(call_keys_by_id.get(msg.tool_call_id or ""))
                         if on_tool_event is not None:
                             on_tool_event(event[0], event[1])
                     elif isinstance(msg, AIMessage):
+                        _record_run_command_keys(msg, call_keys_by_id)
                         text = _extract_assistant_text(msg)
                         if text:
                             assistant_chunks.append(text)

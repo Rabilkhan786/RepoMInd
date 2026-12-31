@@ -41,6 +41,7 @@ from coding_agent.terminal.session_switcher import SessionSwitcher, SessionSwitc
 from coding_agent.workspace.changes import FileConflictError, restore_file_change
 from coding_agent.workspace.lsp.client import LspClientManager
 from coding_agent.workspace.lsp.watcher import WorkspaceWatcher
+from coding_agent.workspace.tools.commands import cleanup_session_background_processes
 from coding_agent.workspace.tools.external import load_approved_mcp_tools
 from coding_agent.workspace.tools.filesystem import GuardedWorkspaceBackend
 
@@ -226,6 +227,7 @@ async def _run_interactive_session(application: Application, resume_id: str | No
                     ):
                         render_diff(console, output, title=name)
 
+                seen_session_ids: set[str] = {session.id}
                 _render_banner(application, session.id)
                 if resume_id is not None:
                     recovery = await switcher.inspect_recovery(ws.id)
@@ -349,6 +351,13 @@ async def _run_interactive_session(application: Application, resume_id: str | No
                             except SessionSwitchError as exc:
                                 console.print(f"[bold yellow]{escape(str(exc))}[/bold yellow]")
                                 continue
+                            if new_mode != "build":
+                                mode_errors: list[str] = []
+                                await cleanup_session_background_processes(
+                                    session.id, workspace_id=ws.id, errors=mode_errors
+                                )
+                                for msg in mode_errors:
+                                    console.print(f"[bold yellow]{escape(msg)}[/bold yellow]")
                             cfg.agent.mode = new_mode  # type: ignore[assignment]
                             agent = _make_agent()
                             render_status_panel(
@@ -402,12 +411,19 @@ async def _run_interactive_session(application: Application, resume_id: str | No
                                         pending_file_history_ids=report.pending_file_history_ids,
                                     )
                                     continue
+                                clear_errors: list[str] = []
+                                await cleanup_session_background_processes(
+                                    session.id, workspace_id=ws.id, errors=clear_errors
+                                )
+                                for msg in clear_errors:
+                                    console.print(f"[bold yellow]{escape(msg)}[/bold yellow]")
                                 session = await sessions.create_session(
                                     workspace_id=ws.id,
                                     title="Interactive session",
                                     model=model_id,
                                     mode=cfg.agent.mode,
                                 )
+                                seen_session_ids.add(session.id)
                                 render_status_panel(
                                     console,
                                     workspace_root=application.workspace_root,
@@ -519,15 +535,24 @@ async def _run_interactive_session(application: Application, resume_id: str | No
                         continue
                     if result.error:
                         console.print(f"[bold red]Run failed:[/bold red] {escape(result.error)}")
-                    elif result.run.status == "succeeded":
-                        if cfg.agent.mode == "build" and result.verification_status in {
-                            "failed",
-                            "blocked",
-                            "not_run",
-                        }:
+                        if cfg.agent.mode == "build":
+                            ver_status = result.verification_status or "not_run"
                             console.print(
-                                f"[bold yellow]Verification status: "
-                                f"{escape(result.verification_status)}[/bold yellow]"
+                                "[bold yellow]Verification status: "
+                                f"{escape(ver_status)}[/bold yellow]"
+                            )
+                    elif result.run.status == "succeeded":
+                        if cfg.agent.mode == "build":
+                            ver_status = result.verification_status or "not_run"
+                            style = (
+                                "bold green"
+                                if ver_status == "passed"
+                                else "bold red"
+                                if ver_status == "failed"
+                                else "bold yellow"
+                            )
+                            console.print(
+                                f"[{style}]Verification status: {escape(ver_status)}[/{style}]"
                             )
                         if result.assistant_text:
                             try:
@@ -559,6 +584,14 @@ async def _run_interactive_session(application: Application, resume_id: str | No
                                     console.print(f"[dim]• {escape(mem_err)}[/dim]")
 
         finally:
+            all_ids = locals().get("seen_session_ids", {session.id}) | {session.id}
+            for sid in all_ids:
+                exit_errors: list[str] = []
+                await cleanup_session_background_processes(
+                    sid, workspace_id=ws.id, errors=exit_errors
+                )
+                for msg in exit_errors:
+                    console.print(f"[bold yellow]{escape(msg)}[/bold yellow]")
             await watcher.stop()
             await lsp_manager.aclose()
 
@@ -657,8 +690,7 @@ def prompt_approval(tool_name: str, sanitized_args: dict[str, object], arguments
             border_style="yellow",
         )
     )
-    answer = Prompt.ask("Decision", choices=["approve", "reject"], default="reject")
-    return answer
+    return Prompt.ask("Decision", choices=["approve", "reject"], default="reject")
 
 
 def prompt_clarification(question: str) -> str:

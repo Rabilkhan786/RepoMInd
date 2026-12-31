@@ -420,7 +420,7 @@ async def test_build_mode_tools_approval_reject_and_approve_flow(tmp_path: Path)
         assert (ws_path / "notes.txt").read_text(encoding="utf-8") == "bar\nbar\n"
         assert any(name == "apply_patch" and "+bar" in out for name, out in r_build.tool_events)
         assert any(
-            name == "run_command" and "ERROR:" in out and "Shell" in out
+            name == "run_command" and "DENIED:" in out and "Shell" in out
             for name, out in r_build.tool_events
         )
         assert any(

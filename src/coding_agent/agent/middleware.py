@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Sequence
 from typing import Any, NotRequired
 
@@ -23,19 +25,104 @@ from langchain.agents.middleware import (
     ToolCallLimitMiddleware,
 )
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from coding_agent.config.schema import AgentLimitsConfig, AgentMode
 
 READ_ONLY_FILESYSTEM_TOOLS: list[Any] = ["ls", "glob", "grep", "read_file"]
 
 
+_MUTATION_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file", "apply_patch"})
+_BLOCKED_PREFIXES: tuple[str, ...] = ("ERROR:", "DENIED:", "REJECTED", "UNAVAILABLE:", "BLOCKED:")
+DEFAULT_MAX_NO_PROGRESS_STEPS = 4
+_RECENT_SIGNATURE_WINDOW = 8
+
+
+def _trailing_batch_has_mutation(messages: Sequence[Any]) -> bool:
+    """Return True when the trailing tool batch contains a real file mutation."""
+    last_ai_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[idx], AIMessage):
+            last_ai_idx = idx
+            break
+    if last_ai_idx == -1:
+        return False
+    return any(
+        isinstance(tm, ToolMessage)
+        and (tm.name or "") in _MUTATION_TOOLS
+        and not str(tm.content).startswith(_BLOCKED_PREFIXES)
+        and not str(tm.content).startswith("No changes needed")
+        for tm in messages[last_ai_idx + 1 :]
+    )
+
+
+def compute_turn_progress(
+    messages: Sequence[Any],
+    last_signature: str = "",
+    recent_signatures: Sequence[str] = (),
+) -> tuple[bool, str]:
+    """Assess whether the trailing tool-result batch made meaningful progress.
+
+    Returns ``(made_progress, batch_signature)``. Successful file edits always
+    count as progress. Repeated identical tool-result batches, todo-only
+    updates, or batches containing only denied/rejected/blocked results do not.
+    """
+    last_ai_idx = -1
+    for idx in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[idx], AIMessage):
+            last_ai_idx = idx
+            break
+    if last_ai_idx == -1:
+        return True, last_signature
+    ai_msg = messages[last_ai_idx]
+    tool_msgs = [m for m in messages[last_ai_idx + 1 :] if isinstance(m, ToolMessage)]
+    if not tool_msgs:
+        return True, last_signature
+
+    args_by_id: dict[str, str] = {}
+    for tc in getattr(ai_msg, "tool_calls", None) or ():
+        if isinstance(tc, dict) and isinstance(tc.get("id"), str):
+            args_by_id[tc["id"]] = json.dumps(tc.get("args", {}), sort_keys=True, default=str)
+
+    parts: list[str] = []
+    any_file_mutation = False
+    all_denied_or_rejected = True
+    only_todos = True
+    for tm in tool_msgs:
+        name = tm.name or "tool"
+        content = str(tm.content)
+        if name != "write_todos":
+            only_todos = False
+        if not content.startswith(("DENIED:", "REJECTED", "UNAVAILABLE:", "BLOCKED:")):
+            all_denied_or_rejected = False
+        if (
+            name in _MUTATION_TOOLS
+            and not content.startswith(_BLOCKED_PREFIXES)
+            and not content.startswith("No changes needed")
+        ):
+            any_file_mutation = True
+        arg_raw = args_by_id.get(tm.tool_call_id or "", "")
+        parts.append(f"{name}:{arg_raw}:{content}")
+
+    sig = hashlib.sha256("|".join(sorted(parts)).encode("utf-8", errors="replace")).hexdigest()
+    if any_file_mutation:
+        return True, sig
+    if only_todos or all_denied_or_rejected:
+        return False, sig
+    if sig == last_signature or sig in recent_signatures:
+        return False, sig
+    return True, sig
+
+
 class _RunBudgetState(AgentState[Any]):
-    """Checkpointed per-run call counters scoped by ``runtime.context.run_id``."""
+    """Checkpointed per-run call counters and progress state scoped by ``run_id``."""
 
     active_run_id: NotRequired[str]
     run_model_calls_used: NotRequired[int]
     run_tool_calls_used: NotRequired[int]
+    no_progress_streak: NotRequired[int]
+    last_progress_signature: NotRequired[str]
+    recent_progress_signatures: NotRequired[list[str]]
 
 
 class PersistentRunBudgetMiddleware(AgentMiddleware[_RunBudgetState, Any]):
@@ -49,10 +136,17 @@ class PersistentRunBudgetMiddleware(AgentMiddleware[_RunBudgetState, Any]):
 
     state_schema = _RunBudgetState
 
-    def __init__(self, *, max_model_calls: int, max_tool_calls: int) -> None:
-        """Store trusted per-run model and tool call ceilings."""
+    def __init__(
+        self,
+        *,
+        max_model_calls: int,
+        max_tool_calls: int,
+        max_no_progress_steps: int = DEFAULT_MAX_NO_PROGRESS_STEPS,
+    ) -> None:
+        """Store trusted per-run model, tool, and no-progress ceilings."""
         self.max_model_calls = max_model_calls
         self.max_tool_calls = max_tool_calls
+        self.max_no_progress_steps = max_no_progress_steps
 
     def _run_id(self, runtime: Any) -> str:
         ctx = getattr(runtime, "context", None)
@@ -68,6 +162,9 @@ class PersistentRunBudgetMiddleware(AgentMiddleware[_RunBudgetState, Any]):
                 "active_run_id": run_id,
                 "run_model_calls_used": 0,
                 "run_tool_calls_used": 0,
+                "no_progress_streak": 0,
+                "last_progress_signature": "",
+                "recent_progress_signatures": [],
             }
         used_models = int(state.get("run_model_calls_used", 0))
         if used_models >= self.max_model_calls:
@@ -75,6 +172,35 @@ class PersistentRunBudgetMiddleware(AgentMiddleware[_RunBudgetState, Any]):
                 f"Run '{run_id}' exceeded persisted model call limit "
                 f"({used_models}/{self.max_model_calls})."
             )
+        prev_sig = str(state.get("last_progress_signature", "") or "")
+        prev_recent = list(state.get("recent_progress_signatures", ()) or ())
+        prev_streak = int(state.get("no_progress_streak", 0))
+        made_progress, next_sig = compute_turn_progress(
+            state.get("messages", []),
+            prev_sig,
+            prev_recent,
+        )
+        if made_progress:
+            next_streak = 0
+            # Reset window on real file edits so re-running verification counts as fresh progress.
+            has_real_edit = _trailing_batch_has_mutation(state.get("messages", []))
+            next_recent = (
+                [] if has_real_edit else [*prev_recent, next_sig][-_RECENT_SIGNATURE_WINDOW:]
+            )
+        else:
+            next_streak = prev_streak + 1
+            next_recent = [*prev_recent, next_sig][-_RECENT_SIGNATURE_WINDOW:]
+        if next_streak >= self.max_no_progress_steps:
+            raise RuntimeError(
+                f"Run '{run_id}' stopped due to no progress "
+                f"({next_streak}/{self.max_no_progress_steps} non-progress steps)."
+            )
+        if next_streak != prev_streak or next_sig != prev_sig or next_recent != prev_recent:
+            return {
+                "no_progress_streak": next_streak,
+                "last_progress_signature": next_sig,
+                "recent_progress_signatures": next_recent,
+            }
         return None
 
     def after_model(self, state: _RunBudgetState, runtime: Any) -> dict[str, Any] | None:
@@ -149,10 +275,12 @@ def build_core_middleware(
     if mode in {"plan", "build"}:
         items.append(TodoListMiddleware())
     if model is not None:
+        keep_tokens = max(1_000, min(limits.context_token_limit // 4, 12_000))
         items.append(
             SummarizationMiddleware(
                 model=model,
                 trigger=("tokens", limits.context_token_limit),
+                keep=("tokens", keep_tokens),
             )
         )
     if filesystem_backend is not None:
@@ -160,6 +288,7 @@ def build_core_middleware(
             FilesystemMiddleware(
                 backend=filesystem_backend,
                 tools=READ_ONLY_FILESYSTEM_TOOLS,
+                grep_max_count=100,
             )
         )
         if skill_sources:

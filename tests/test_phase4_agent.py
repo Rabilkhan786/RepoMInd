@@ -361,7 +361,7 @@ async def test_nine_custom_tool_wrappers_schemas_and_mode_registration(tmp_path:
             {"relative_path", "old_text", "new_text"},
         ),
         "apply_patch": ({"patch"}, {"patch"}),
-        "run_command": ({"command", "relative_cwd"}, {"command"}),
+        "run_command": ({"action", "command", "process_id", "relative_cwd"}, set()),
         "get_diagnostics": ({"relative_path"}, {"relative_path"}),
         "find_definition": (
             {"relative_path", "line", "character"},
@@ -659,6 +659,39 @@ def test_verification_status_tracks_independent_checks_and_header_only() -> None
         == "passed"
     )
 
+    # 10. Default relative_cwd normalizes to the same key; distinct cwds stay independent.
+    from coding_agent.agent.coder import _normalize_command_key, _record_run_command_keys
+
+    k_default = _normalize_command_key({"command": ["python", "app.py"]})
+    k_explicit = _normalize_command_key({"command": ["python", "app.py"], "relative_cwd": "."})
+    k_subdir = _normalize_command_key({"command": ["python", "app.py"], "relative_cwd": "sub"})
+    assert k_default == k_explicit
+    assert k_default != k_subdir
+    assert (
+        _classify_verification_status(
+            [("run_command", fail), ("run_command", ok)],
+            command_keys=[k_default, k_explicit],
+        )
+        == "passed"
+    )
+    assert (
+        _classify_verification_status(
+            [("run_command", fail), ("run_command", ok)],
+            command_keys=[k_default, k_subdir],
+        )
+        == "failed"
+    )
+
+    seeded: dict[str, str] = {}
+    ai_msg = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "call-1", "name": "run_command", "args": {"command": ["pytest"]}},
+        ],
+    )
+    _record_run_command_keys(ai_msg, seeded)
+    assert seeded["call-1"] == _normalize_command_key({"command": ["pytest"], "relative_cwd": "."})
+
 
 def test_workspace_info_uses_effective_runtime_permissions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -711,3 +744,570 @@ def test_workspace_info_uses_effective_runtime_permissions(
     out_host = host_agent.nodes["tools"].bound.tools_by_name["get_workspace_info"].func(rt)
     assert "exec_backend=trusted_host" in out_host
     assert "gui_capable=True" not in out_host
+
+
+def test_phase3_initial_workspace_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Phase 3: Verify bounded, safe initial workspace and environment context."""
+    import coding_agent.agent.prompts as prompts_mod
+    import coding_agent.workspace.tools.commands as cmd_mod
+    from coding_agent.agent.prompts import build_system_prompt, build_workspace_context
+    from coding_agent.config.schema import PermissionsConfig
+    from coding_agent.workspace.changes import GitSnapshot
+
+    monkeypatch.setattr(cmd_mod, "docker_isolation_available", lambda: True)
+    monkeypatch.setattr(
+        prompts_mod,
+        "git_status",
+        lambda _ws: GitSnapshot(
+            command=("git",), exit_code=128, stdout="", stderr="not a repo", truncated=False
+        ),
+    )
+
+    # 1. Empty workspace
+    empty_ws = tmp_path / "empty"
+    empty_ws.mkdir()
+    ctx_empty = build_workspace_context(empty_ws, permissions=PermissionsConfig())
+    assert "Execution backend: docker (image=" in ctx_empty
+    assert "GUI status: unavailable" in ctx_empty
+    assert "Top-level: (empty)" in ctx_empty
+    assert "Languages: none detected" in ctx_empty
+    assert "Manifests: none detected" in ctx_empty
+    assert "Build/test configs: none detected" in ctx_empty
+    assert "Git: not a repository" in ctx_empty
+
+    # 2. Existing Python project + restricted files excluded
+    py_ws = tmp_path / "py_repo"
+    (py_ws / "src").mkdir(parents=True)
+    (py_ws / "node_modules").mkdir()
+    (py_ws / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (py_ws / "pyproject.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
+    (py_ws / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    (py_ws / ".env").write_text("SECRET=never-show\n", encoding="utf-8")
+    (py_ws / "private.key").write_text("KEY=never-show\n", encoding="utf-8")
+    (py_ws / "node_modules" / "pkg.js").write_text("module.exports = {}\n", encoding="utf-8")
+    ctx_py = build_workspace_context(py_ws, permissions=PermissionsConfig())
+    assert "Languages: Python" in ctx_py
+    assert "Manifests: pyproject.toml" in ctx_py
+    assert "Build/test configs: pytest.ini" in ctx_py
+    assert ".env" not in ctx_py
+    assert "private.key" not in ctx_py
+    assert "node_modules" not in ctx_py
+    assert "JavaScript" not in ctx_py
+    assert "never-show" not in ctx_py
+
+    # 3. Existing TypeScript project
+    ts_ws = tmp_path / "ts_repo"
+    (ts_ws / "src").mkdir(parents=True)
+    (ts_ws / "src" / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    (ts_ws / "package.json").write_text("{}\n", encoding="utf-8")
+    (ts_ws / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+    ctx_ts = build_workspace_context(ts_ws, permissions=PermissionsConfig())
+    assert "Languages: TypeScript" in ctx_ts
+    assert "package.json" in ctx_ts
+    assert "tsconfig.json" in ctx_ts
+
+    # 4. Multi-language repo + Git branch
+    multi_ws = tmp_path / "multi_repo"
+    multi_ws.mkdir()
+    (multi_ws / "main.py").write_text("pass\n", encoding="utf-8")
+    (multi_ws / "app.ts").write_text("export {}\n", encoding="utf-8")
+    (multi_ws / "svc.go").write_text("package main\n", encoding="utf-8")
+    monkeypatch.setattr(
+        prompts_mod,
+        "git_status",
+        lambda _ws: GitSnapshot(
+            command=("git",),
+            exit_code=0,
+            stdout="## main...origin/main\n",
+            stderr="",
+            truncated=False,
+        ),
+    )
+    ctx_multi = build_workspace_context(multi_ws, permissions=PermissionsConfig())
+    assert "Languages: Go, Python, TypeScript" in ctx_multi
+    assert "Git: repository (branch: main)" in ctx_multi
+
+    # 5. Trusted host vs unavailable backend
+    host_ctx = build_workspace_context(
+        py_ws, permissions=PermissionsConfig(allow_trusted_host_commands=True)
+    )
+    assert "Execution backend: trusted_host" in host_ctx
+    monkeypatch.setattr(cmd_mod, "docker_isolation_available", lambda: False)
+    unavail_ctx = build_workspace_context(py_ws, permissions=PermissionsConfig())
+    assert "Execution backend: unavailable" in unavail_ctx
+    assert "Available executables: none" in unavail_ctx
+
+    # 6. Large repository is bounded
+    large_ws = tmp_path / "large_repo"
+    large_ws.mkdir()
+    for i in range(45):
+        (large_ws / f"mod_{i:02d}.py").write_text("x = 1\n", encoding="utf-8")
+    ctx_large = build_workspace_context(large_ws, permissions=PermissionsConfig())
+    assert "(+15 more)" in ctx_large
+
+    # 7. AGENTS.md included once without duplication alongside workspace context
+    (py_ws / "AGENTS.md").write_text("UNIQUE_PROJECT_RULE_123\n", encoding="utf-8")
+    sys_prompt = build_system_prompt(
+        mode="build",
+        workspace_root=py_ws,
+        permissions=PermissionsConfig(),
+    )
+    assert "--- Initial Workspace Context (untrusted metadata) ---" in sys_prompt
+    assert sys_prompt.count("UNIQUE_PROJECT_RULE_123") == 1
+
+
+def test_phase3_safe_resolved_entry_blocks_escape_and_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject entries resolving outside workspace and skip entries raising OSError."""
+    from coding_agent.agent.prompts import _safe_resolved_entry
+    from coding_agent.config.schema import DEFAULT_DENY_GLOBS
+    from coding_agent.workspace.permissions import DEFAULT_IGNORED_DIRS
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("x = 1\n", encoding="utf-8")
+    link = ws / "alias.py"
+    secret = ws / "innocent.py"
+    secret_target = ws / ".env"
+    secret_target.write_text("SECRET=1\n", encoding="utf-8")
+    unreadable = ws / "unreadable.py"
+    unreadable.write_text("x = 1\n", encoding="utf-8")
+
+    real_resolve = Path.resolve
+
+    def _mock_resolve(self: Path, strict: bool = False) -> Path:
+        if self == link:
+            return outside
+        if self == secret:
+            return secret_target
+        if self == unreadable:
+            raise PermissionError("access denied")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _mock_resolve)
+    assert (
+        _safe_resolved_entry(
+            link,
+            ws.resolve(),
+            rel_posix="alias.py",
+            deny_globs=DEFAULT_DENY_GLOBS,
+            ignored_dirs=DEFAULT_IGNORED_DIRS,
+        )
+        is None
+    )
+    assert (
+        _safe_resolved_entry(
+            unreadable,
+            ws.resolve(),
+            rel_posix="unreadable.py",
+            deny_globs=DEFAULT_DENY_GLOBS,
+            ignored_dirs=DEFAULT_IGNORED_DIRS,
+        )
+        is None
+    )
+    assert (
+        _safe_resolved_entry(
+            secret,
+            ws.resolve(),
+            rel_posix="innocent.py",
+            deny_globs=DEFAULT_DENY_GLOBS,
+            ignored_dirs=DEFAULT_IGNORED_DIRS,
+        )
+        is None
+    )
+
+
+def test_phase4_memory_dedup_bound_and_middleware_limits(tmp_path: Path) -> None:
+    """Phase 4: Bound/deduplicate injected memories and verify middleware token caps."""
+    from deepagents.middleware import FilesystemMiddleware
+    from langchain.agents.middleware import SummarizationMiddleware
+
+    from coding_agent.agent.middleware import build_core_middleware
+    from coding_agent.agent.prompts import DEFAULT_MEMORY_CONTEXT_MAX_CHARS, build_system_prompt
+    from coding_agent.workspace.tools import build_workspace_backend
+
+    # 1. Duplicate and oversized memories are deduplicated and capped.
+    huge_memories = [
+        "Prefer pytest over unittest.",
+        "  prefer   pytest  over unittest.  ",
+        *[f"Memory item {i}: " + ("x" * 200) for i in range(20)],
+    ]
+    prompt = build_system_prompt(
+        mode="build",
+        workspace_root=tmp_path,
+        memories=huge_memories,
+        include_workspace_context=False,
+    )
+    assert "...[truncated]" in prompt
+    mem_section = prompt.split("--- Remembered Context", 1)[1].split(
+        "--- End Remembered Context ---", 1
+    )[0]
+    norm_lines = [
+        " ".join(line.lstrip("- ").lower().split())
+        for line in mem_section.splitlines()
+        if line.strip().startswith("- ")
+    ]
+    assert norm_lines.count("prefer pytest over unittest.") == 1
+    assert len(mem_section) <= DEFAULT_MEMORY_CONTEXT_MAX_CHARS + 200
+
+    # 2. SummarizationMiddleware uses token-based keep & FilesystemMiddleware caps grep.
+    backend = build_workspace_backend(workspace_root=tmp_path, read_only=True)
+    mws = build_core_middleware(
+        AgentLimitsConfig(max_model_calls=10, max_tool_calls=20, context_token_limit=60_000),
+        mode="build",
+        model=RecordingScriptedModel(responses=[]),
+        filesystem_backend=backend,
+    )
+    sum_mw = next(m for m in mws if isinstance(m, SummarizationMiddleware))
+    fs_mw = next(m for m in mws if isinstance(m, FilesystemMiddleware))
+    assert sum_mw.keep == ("tokens", 12_000)
+    assert fs_mw._grep_max_count == 100
+
+
+def test_phase5_evidence_based_completion_gaps() -> None:
+    """Phase 5: Reject discovery-only false passes and preserve pre-interrupt evidence."""
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    from coding_agent.agent.coder import (
+        _classify_verification_status,
+        _is_discovery_command,
+        _normalize_command_key,
+        _seed_current_run_evidence,
+    )
+
+    ok = (
+        "status=succeeded exit_code=0 truncated=False backend=trusted_host env_limited=False\n"
+        "stdout:\n"
+    )
+    fail = (
+        "status=failed exit_code=1 truncated=False backend=trusted_host env_limited=False\n"
+        "stdout:\n"
+    )
+
+    # 1. Discovery/version commands must not produce a passed verification status.
+    k_py_ver = _normalize_command_key({"command": ["python", "--version"]})
+    k_git_st = _normalize_command_key({"command": ["git", "status"]})
+    k_pytest_ver = _normalize_command_key({"command": ["pytest", "--version"]})
+    k_pytest = _normalize_command_key({"command": ["pytest", "-q"]})
+    k_app = _normalize_command_key({"command": ["python", "app.py"]})
+
+    assert _is_discovery_command(k_py_ver) is True
+    assert _is_discovery_command(k_git_st) is True
+    k_pytest_verbose = _normalize_command_key({"command": ["pytest", "-v"]})
+    k_pytest_cap_v = _normalize_command_key({"command": ["pytest", "-V"]})
+    assert _is_discovery_command(k_pytest_ver) is True
+    assert _is_discovery_command(k_pytest_cap_v) is True
+    k_git_v = _normalize_command_key({"command": ["git", "-v"]})
+    assert _is_discovery_command(k_pytest_verbose) is False
+    assert _is_discovery_command(k_git_v) is True
+    assert _classify_verification_status([("run_command", ok)], command_keys=[k_git_v]) == "not_run"
+    assert _is_discovery_command(k_pytest) is False
+    assert _is_discovery_command(k_app) is False
+
+    assert (
+        _classify_verification_status(
+            [("write_file", "--- diff"), ("run_command", ok)],
+            command_keys=[None, k_py_ver],
+        )
+        == "not_run"
+    )
+    assert (
+        _classify_verification_status(
+            [("run_command", ok), ("run_command", ok)],
+            command_keys=[k_git_st, k_pytest_ver],
+        )
+        == "not_run"
+    )
+
+    # 2. Passing unit tests with failing application entrypoint remains failed.
+    assert (
+        _classify_verification_status(
+            [("run_command", ok), ("run_command", fail)],
+            command_keys=[k_pytest, k_app],
+        )
+        == "failed"
+    )
+
+    # 3. Documentation-only edit without commands reports not_run.
+    assert (
+        _classify_verification_status([("edit_file", "--- a/README.md\n+++ b/README.md")])
+        == "not_run"
+    )
+
+    # 4. Pre-interrupt evidence inside current run is preserved; prior turn is excluded.
+    state_values = {
+        "messages": [
+            HumanMessage(content="previous turn"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "old-1", "name": "run_command", "args": {"command": ["pytest"]}}
+                ],
+            ),
+            ToolMessage(content=fail, name="run_command", tool_call_id="old-1"),
+            HumanMessage(content="current turn"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {"id": "cur-1", "name": "run_command", "args": {"command": ["pytest", "-q"]}}
+                ],
+            ),
+            ToolMessage(content=fail, name="run_command", tool_call_id="cur-1"),
+        ]
+    }
+    seeded_keys, prior_events, prior_cmd_keys = _seed_current_run_evidence(state_values)
+    assert "old-1" in seeded_keys
+    assert "cur-1" in seeded_keys
+    assert len(prior_events) == 1
+    assert prior_cmd_keys == [k_pytest]
+    assert _classify_verification_status(prior_events, prior_cmd_keys) == "failed"
+
+    # 5. Recovered discovery failure is cleared without counting as verification.
+    assert (
+        _classify_verification_status(
+            [("run_command", fail), ("run_command", ok), ("run_command", ok)],
+            command_keys=[k_git_st, k_git_st, k_pytest],
+        )
+        == "passed"
+    )
+    assert (
+        _classify_verification_status(
+            [("run_command", fail), ("run_command", ok)],
+            command_keys=[k_git_st, k_git_st],
+        )
+        == "not_run"
+    )
+
+
+def test_phase6_ollama_cloud_provider_selection_and_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 6: Explicit ollama-cloud uses https://ollama.com/v1 and never leaks keys."""
+    from pydantic import SecretStr
+
+    import coding_agent.agent.providers as prov_mod
+    from coding_agent.agent.providers import OLLAMA_CLOUD_BASE_URL, ProviderError, create_chat_model
+    from coding_agent.config.schema import ModelConfig, SecretSettings
+
+    # Missing OLLAMA_API_KEY fails cleanly without fallback.
+    empty_secrets = SecretSettings(ollama_api_key=None)
+    assert "ollama-cloud" not in empty_secrets.available_providers()
+    with pytest.raises(ProviderError, match="Missing API key for provider 'ollama-cloud'"):
+        create_chat_model(
+            ModelConfig(provider="ollama-cloud", model="glm-5.3-flash"),
+            empty_secrets,
+        )
+
+    captured: dict[str, object] = {}
+
+    def _fake_init(model: str, *, model_provider: str, **kwargs: object) -> object:
+        captured["model"] = model
+        captured["model_provider"] = model_provider
+        captured["kwargs"] = dict(kwargs)
+        return RecordingScriptedModel(responses=[])
+
+    monkeypatch.setattr(prov_mod, "init_chat_model", _fake_init)
+
+    synth_key = "SYNTH_OLLAMA_KEY_NEVER_LOG"
+    secrets = SecretSettings(ollama_api_key=SecretStr(synth_key))
+    assert "ollama-cloud" in secrets.available_providers()
+    create_chat_model(
+        ModelConfig(provider="ollama-cloud", model="glm-5.3-flash"),
+        secrets,
+    )
+    assert captured["model"] == "glm-5.3-flash"
+    assert captured["model_provider"] == "openai"
+    kwargs = captured["kwargs"]
+    assert isinstance(kwargs, dict)
+    assert kwargs["base_url"] == OLLAMA_CLOUD_BASE_URL
+    assert kwargs["api_key"] == synth_key
+
+    # Local 'ollama' never picks up OLLAMA_API_KEY or switches to cloud automatically.
+    captured.clear()
+    create_chat_model(
+        ModelConfig(provider="ollama", model="glm-5.3-flash"),
+        secrets,
+    )
+    assert captured["model_provider"] == "ollama"
+    local_kwargs = captured["kwargs"]
+    assert isinstance(local_kwargs, dict)
+    assert "api_key" not in local_kwargs
+    assert "base_url" not in local_kwargs
+
+
+def test_phase1_batch_tool_execution_budget_and_parallel_interrupts(tmp_path: Path) -> None:
+    """Batching guidance, multi-call budget accounting, and parallel interrupt resume map."""
+    from types import SimpleNamespace
+
+    from coding_agent.agent.coder import _build_resume_command
+    from coding_agent.agent.middleware import PersistentRunBudgetMiddleware
+    from coding_agent.agent.prompts import build_system_prompt
+
+    prompt = build_system_prompt(mode="build", workspace_root=tmp_path)
+    assert "Batch independent tool calls in one response" in prompt
+    assert "never concurrently mutate the same file" in prompt
+
+    # PersistentRunBudgetMiddleware counts every tool call in a single batched AIMessage.
+    mw = PersistentRunBudgetMiddleware(max_model_calls=5, max_tool_calls=4)
+    rt = SimpleNamespace(context=SimpleNamespace(run_id="run-batch-1"))
+    batched_ai = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "tc-1", "name": "read_file", "args": {"file_path": "/a.py"}},
+            {"id": "tc-2", "name": "read_file", "args": {"file_path": "/b.py"}},
+            {"id": "tc-3", "name": "read_file", "args": {"file_path": "/c.py"}},
+        ],
+    )
+    upd = mw.after_model(
+        {
+            "active_run_id": "run-batch-1",
+            "run_model_calls_used": 0,
+            "run_tool_calls_used": 0,
+            "messages": [batched_ai],
+        },
+        rt,
+    )
+    assert upd is not None
+    assert upd["run_model_calls_used"] == 1
+    assert upd["run_tool_calls_used"] == 3
+
+    # A second batch of 2 pushes total to 5 > max_tool_calls=4 and fails closed.
+    batched_ai_2 = AIMessage(
+        content="",
+        tool_calls=[
+            {"id": "tc-4", "name": "read_file", "args": {"file_path": "/d.py"}},
+            {"id": "tc-5", "name": "read_file", "args": {"file_path": "/e.py"}},
+        ],
+    )
+    with pytest.raises(RuntimeError, match="exceeded persisted tool call limit"):
+        mw.after_model(
+            {
+                "active_run_id": "run-batch-1",
+                "run_model_calls_used": 1,
+                "run_tool_calls_used": 3,
+                "messages": [batched_ai_2],
+            },
+            rt,
+        )
+
+    # _build_resume_command maps multiple parallel interrupts to exact per-ID decisions.
+    seen_tools: list[str] = []
+
+    def _decide(payload: dict[str, object]) -> str:
+        t = str(payload.get("tool", ""))
+        seen_tools.append(t)
+        return "approve" if t == "write_file" else "reject"
+
+    cmd = _build_resume_command(
+        [
+            ("int-1", {"type": "waiting_approval", "tool": "write_file"}),
+            ("int-2", {"type": "waiting_approval", "tool": "run_command"}),
+        ],
+        _decide,
+    )
+    assert cmd.resume == {"int-1": "approve", "int-2": "reject"}
+    assert seen_tools == ["write_file", "run_command"]
+
+
+def test_phase2_no_progress_detection_and_deterministic_summary() -> None:
+    """No-progress detection stops loops, resets on edits/new info, and summarizes stops."""
+    from types import SimpleNamespace
+
+    from langchain_core.messages import ToolMessage
+
+    from coding_agent.agent.coder import _build_deterministic_summary
+    from coding_agent.agent.middleware import PersistentRunBudgetMiddleware, compute_turn_progress
+
+    # 1. Identical repeated failing batch counts as no progress; new info resets.
+    ai1 = AIMessage(
+        content="",
+        tool_calls=[{"id": "c1", "name": "run_command", "args": {"command": ["pytest"]}}],
+    )
+    tm_fail = ToolMessage(
+        content="status=failed exit_code=1\nstdout:\nAssertionError",
+        name="run_command",
+        tool_call_id="c1",
+    )
+    prog1, sig1 = compute_turn_progress([ai1, tm_fail], "")
+    assert prog1 is True
+    prog2, sig2 = compute_turn_progress([ai1, tm_fail], sig1)
+    assert prog2 is False
+    assert sig2 == sig1
+
+    tm_new = ToolMessage(
+        content="status=failed exit_code=1\nstdout:\nKeyError: 'x'",
+        name="run_command",
+        tool_call_id="c1",
+    )
+    prog3, sig3 = compute_turn_progress([ai1, tm_new], sig2)
+    assert prog3 is True
+    assert sig3 != sig2
+
+    # 2. Successful file mutation counts as progress; rejected edit and todo-only do not.
+    ai_edit = AIMessage(
+        content="",
+        tool_calls=[{"id": "e1", "name": "edit_file", "args": {"relative_path": "a.py"}}],
+    )
+    tm_edit_ok = ToolMessage(content="--- a/a.py\n+++ b/a.py", name="edit_file", tool_call_id="e1")
+    tm_edit_rej = ToolMessage(
+        content="REJECTED by developer: edit_file was not executed.",
+        name="edit_file",
+        tool_call_id="e1",
+    )
+    assert compute_turn_progress([ai_edit, tm_edit_ok], sig3)[0] is True
+    assert compute_turn_progress([ai_edit, tm_edit_rej], "")[0] is False
+    tm_noop = ToolMessage(
+        content="No changes needed for 'a.py'.",
+        name="edit_file",
+        tool_call_id="e1",
+    )
+    noop_prog1, noop_sig = compute_turn_progress([ai_edit, tm_noop], "")
+    assert noop_prog1 is True
+    assert compute_turn_progress([ai_edit, tm_noop], noop_sig)[0] is False
+
+    ai_todo = AIMessage(
+        content="",
+        tool_calls=[{"id": "t1", "name": "write_todos", "args": {"todos": []}}],
+    )
+    tm_todo = ToolMessage(content="Updated todos.", name="write_todos", tool_call_id="t1")
+    assert compute_turn_progress([ai_todo, tm_todo], "")[0] is False
+
+    # 3. Middleware stops after max_no_progress_steps consecutive non-progress checks.
+    mw = PersistentRunBudgetMiddleware(
+        max_model_calls=10,
+        max_tool_calls=20,
+        max_no_progress_steps=3,
+    )
+    rt = SimpleNamespace(context=SimpleNamespace(run_id="run-np-1"))
+    state = {
+        "active_run_id": "run-np-1",
+        "run_model_calls_used": 2,
+        "run_tool_calls_used": 2,
+        "no_progress_streak": 2,
+        "last_progress_signature": sig1,
+        "messages": [ai1, tm_fail],
+    }
+    with pytest.raises(RuntimeError, match="stopped due to no progress"):
+        mw.before_model(state, rt)  # type: ignore[arg-type]
+
+    # 4. Deterministic summary reports exact observed evidence without extra LLM call.
+    summary = _build_deterministic_summary(
+        [("write_file", "--- diff"), ("run_command", "status=succeeded exit_code=0")],
+        verification_status="passed",
+        error="RuntimeError: exceeded persisted model call limit (20/20).",
+    )
+    assert "exceeded persisted model call limit" in summary
+    assert "successful file edits: 1" in summary
+    assert "Verification status: passed" in summary
+
+    # 5. Alternating repeated loop (A -> B -> A -> B) is detected via recent_signatures.
+    prog_a, sig_a = compute_turn_progress([ai1, tm_fail], "", [])
+    assert prog_a is True
+    prog_b, sig_b = compute_turn_progress([ai1, tm_new], sig_a, [sig_a])
+    assert prog_b is True
+    prog_a2, _ = compute_turn_progress([ai1, tm_fail], sig_b, [sig_a, sig_b])
+    assert prog_a2 is False
+    prog_b2, _ = compute_turn_progress([ai1, tm_new], sig_a, [sig_a, sig_b])
+    assert prog_b2 is False

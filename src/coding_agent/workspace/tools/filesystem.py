@@ -8,6 +8,7 @@ backend boundary itself—even if invoked directly by middleware.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -426,6 +427,7 @@ def build_filesystem_tools(
     receipts: ReceiptService,
     history: FileHistoryService,
     ignored_dirs: tuple[str, ...] = DEFAULT_IGNORED_DIRS,
+    post_edit_hook: Callable[[Path, Sequence[str]], Awaitable[str]] | None = None,
 ) -> list[BaseTool]:
     """Create guarded filesystem mutation tools with receipts and approval interrupts.
 
@@ -438,6 +440,18 @@ def build_filesystem_tools(
     a unified diff or explicit denial/error text.
     """
     policy = PermissionPolicy(permissions, ignored_dirs=ignored_dirs)
+
+    async def _append_post_edit(
+        workspace_root: Path,
+        changed_paths: Sequence[str],
+        body: str,
+    ) -> str:
+        if post_edit_hook is None or not changed_paths:
+            return body
+        diag_summary = await post_edit_hook(workspace_root, changed_paths)
+        if not diag_summary:
+            return body
+        return f"{body}\n\n--- Automatic LSP Diagnostics ---\n{diag_summary}"
 
     @tool
     async def write_file(
@@ -484,7 +498,10 @@ def build_filesystem_tools(
             new_status="succeeded",
             result={"path": relative_path, "changed": res.changed},
         )
-        return res.diff or f"No changes needed for '{relative_path}'."
+        body = res.diff or f"No changes needed for '{relative_path}'."
+        if res.changed:
+            return await _append_post_edit(ctx.workspace_root, [relative_path], body)
+        return body
 
     @tool
     async def edit_file(
@@ -537,7 +554,10 @@ def build_filesystem_tools(
             new_status="succeeded",
             result={"path": relative_path, "changed": res.changed},
         )
-        return res.diff or f"No changes needed for '{relative_path}'."
+        body = res.diff or f"No changes needed for '{relative_path}'."
+        if res.changed:
+            return await _append_post_edit(ctx.workspace_root, [relative_path], body)
+        return body
 
     @tool
     async def apply_patch(patch: str, runtime: ToolRuntime[Any]) -> str:
@@ -583,6 +603,10 @@ def build_filesystem_tools(
             },
         )
         combined = "".join(r.diff for r in results if r.diff)
-        return combined or "No changes needed for patch."
+        body = combined or "No changes needed for patch."
+        changed_paths = [r.history.relative_path for r in results if r.changed]
+        if changed_paths:
+            return await _append_post_edit(ctx.workspace_root, changed_paths, body)
+        return body
 
     return [write_file, edit_file, apply_patch]

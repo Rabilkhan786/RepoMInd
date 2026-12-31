@@ -489,3 +489,348 @@ async def test_seq3_lsp_client_manager_reuses_and_closes(
 
     await mgr.aclose()
     assert closed == 1
+
+
+@pytest.mark.asyncio
+async def test_phase2_collect_post_edit_diagnostics_and_hook(tmp_path: Path) -> None:
+    """Phase 2: Post-edit LSP hook syncs changed Python files and appends diagnostics."""
+    from types import SimpleNamespace
+
+    from coding_agent.config.schema import PermissionsConfig
+    from coding_agent.storage.database import ApplicationDatabase
+    from coding_agent.storage.file_history import FileHistoryService
+    from coding_agent.storage.receipts import ReceiptService
+    from coding_agent.storage.sessions import SessionService
+    from coding_agent.workspace.lsp.client import (
+        LanguageServerSpec,
+        LspClientManager,
+        LspUnavailableError,
+    )
+    from coding_agent.workspace.tools.filesystem import build_filesystem_tools
+    from coding_agent.workspace.tools.lsp import collect_post_edit_diagnostics
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    py_file = ws / "app.py"
+    py_file.write_text("x: int = 'bad'\n", encoding="utf-8")
+    (ws / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (ws / "notes.txt").write_text("plain text\n", encoding="utf-8")
+
+    spec = LanguageServerSpec(
+        language_id="python",
+        command=("fake-py-lsp",),
+        file_extensions=(".py",),
+    )
+
+    class _FakeClient:
+        def __init__(self, diags: list[dict[str, object]]) -> None:
+            self.diagnostics: dict[str, list[dict[str, object]]] = {}
+            self._next = diags
+            self.synced: list[Path] = []
+
+        async def sync_document(self, path: Path, _text: str) -> None:
+            self.synced.append(path)
+            self.diagnostics[str(path.resolve(strict=False))] = list(self._next)
+
+        def get_diagnostics(self, path: Path) -> list[dict[str, object]]:
+            return list(self.diagnostics.get(str(path.resolve(strict=False)), []))
+
+    class _FakeManager(LspClientManager):
+        def __init__(self, client: _FakeClient | None, *, unavailable: bool = False) -> None:
+            super().__init__()
+            self._client = client
+            self._unavailable = unavailable
+
+        async def get_client(  # type: ignore[override]
+            self,
+            *,
+            spec: LanguageServerSpec,
+            workspace_root: Path,
+            deny_globs: tuple[str, ...] = (),
+            ignored_dirs: tuple[str, ...] = (),
+        ) -> _FakeClient:
+            if self._unavailable or self._client is None:
+                raise LspUnavailableError("server missing")
+            return self._client
+
+    diag_item = {"severity": 1, "message": "Type 'str' is not assignable to 'int'"}
+    fake_client = _FakeClient([diag_item])
+    mgr = _FakeManager(fake_client)
+    summary = await collect_post_edit_diagnostics(
+        workspace_root=ws,
+        relative_paths=["app.py", "app.py", ".env", "notes.txt", "missing.py"],
+        client_manager=mgr,
+        language_servers={"python": spec},
+        permissions=PermissionsConfig(),
+        diagnostics_wait_seconds=0.2,
+    )
+    assert "app.py:" in summary
+    assert "Type 'str' is not assignable to 'int'" in summary
+    assert ".env" not in summary
+    assert "notes.txt" not in summary
+    assert "missing.py" not in summary
+    assert len(fake_client.synced) == 1
+
+    # Clean file reports no issues.
+    clean_mgr = _FakeManager(_FakeClient([]))
+    clean_summary = await collect_post_edit_diagnostics(
+        workspace_root=ws,
+        relative_paths=["app.py"],
+        client_manager=clean_mgr,
+        language_servers={"python": spec},
+        permissions=PermissionsConfig(),
+        diagnostics_wait_seconds=0.2,
+    )
+    assert clean_summary == "app.py: no issues reported."
+
+    # Unavailable server reports non-fatal note instead of raising.
+    unavail_summary = await collect_post_edit_diagnostics(
+        workspace_root=ws,
+        relative_paths=["app.py"],
+        client_manager=_FakeManager(None, unavailable=True),
+        language_servers={"python": spec},
+        permissions=PermissionsConfig(),
+        diagnostics_wait_seconds=0.2,
+    )
+    assert "LSP unavailable" in unavail_summary
+
+    # No-op when client_manager is None.
+    assert (
+        await collect_post_edit_diagnostics(
+            workspace_root=ws,
+            relative_paths=["app.py"],
+            client_manager=None,
+        )
+        == ""
+    )
+
+    # Verify build_filesystem_tools appends post_edit_hook output on changed write_file.
+    db_path = tmp_path / "app.sqlite3"
+    async with ApplicationDatabase(db_path) as db:
+        sessions = SessionService(db)
+        ws_rec = await sessions.get_or_create_workspace(ws)
+        session = await sessions.create_session(
+            workspace_id=ws_rec.id,
+            model="test:model",
+            mode="build",
+            title="p2",
+        )
+        run, _claim = await sessions.start_run(
+            session_id=session.id,
+            workspace_id=ws_rec.id,
+            model="test:model",
+            mode="build",
+            config_hash="cfg",
+        )
+        receipts = ReceiptService(db)
+        history = FileHistoryService(db)
+        seen_paths: list[list[str]] = []
+
+        async def _hook(root: Path, paths: object) -> str:
+            assert root == ws
+            assert isinstance(paths, list)
+            seen_paths.append(list(paths))
+            return "app.py: no issues reported."
+
+        perms = PermissionsConfig(edit_policy="allow")
+        tools = {
+            t.name: t
+            for t in build_filesystem_tools(
+                permissions=perms,
+                receipts=receipts,
+                history=history,
+                post_edit_hook=_hook,
+            )
+        }
+        runtime = SimpleNamespace(
+            context=SimpleNamespace(
+                workspace_root=ws,
+                mode="build",
+                run_id=run.id,
+            ),
+            tool_call_id="tc-write-1",
+        )
+        out = await tools["write_file"].coroutine(
+            relative_path="app.py",
+            content="x: int = 1\n",
+            runtime=runtime,
+        )
+        assert "--- Automatic LSP Diagnostics ---" in out
+        assert "app.py: no issues reported." in out
+        assert seen_paths == [["app.py"]]
+
+
+@pytest.mark.asyncio
+async def test_phase2_stale_versioned_diagnostics_rejected(tmp_path: Path) -> None:
+    """Reject stale versioned publishDiagnostics and mark unversioned responses honestly."""
+    import asyncio
+    import json
+
+    from coding_agent.config.schema import PermissionsConfig
+    from coding_agent.workspace.lsp.client import (
+        LanguageServerSpec,
+        LspClient,
+        LspClientManager,
+        LspError,
+        path_to_uri,
+    )
+    from coding_agent.workspace.tools.lsp import _await_diagnostics, collect_post_edit_diagnostics
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    py_file = ws / "sample.py"
+    py_file.write_text("x: int = 'bad'\n", encoding="utf-8")
+    resolved_key = str(py_file.resolve(strict=False))
+    uri = path_to_uri(py_file.resolve(strict=False))
+
+    spec = LanguageServerSpec(
+        language_id="python",
+        command=("fake-py-lsp",),
+        file_extensions=(".py",),
+    )
+
+    # 1. Verify LspClient._read_loop drops outdated versioned publishDiagnostics.
+    def _frame(payload: dict[str, object]) -> bytes:
+        raw = json.dumps(payload).encode("utf-8")
+        return f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw
+
+    reader = asyncio.StreamReader()
+    client = LspClient(spec=spec, workspace_root=ws)
+    client._doc_versions[uri] = 2
+    reader.feed_data(
+        _frame(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": uri,
+                    "version": 1,
+                    "diagnostics": [{"severity": 1, "message": "stale v1 error"}],
+                },
+            }
+        )
+    )
+    reader.feed_data(
+        _frame(
+            {
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {
+                    "uri": uri,
+                    "version": 2,
+                    "diagnostics": [],
+                },
+            }
+        )
+    )
+    reader.feed_eof()
+
+    class _FakeProc:
+        stdout = reader
+
+    client._proc = _FakeProc()  # type: ignore[assignment]
+    await client._read_loop()
+    assert client.get_diagnostics(py_file) == []
+    assert client.get_diagnostic_version(py_file) == 2
+
+    # 2. _await_diagnostics rejects stale version and times out cleanly if no fresh version arrives.
+    client.diagnostics[resolved_key] = [{"severity": 1, "message": "stale v2"}]
+    client.diagnostic_versions[resolved_key] = 2
+    with pytest.raises(LspError, match="No diagnostics published"):
+        await _await_diagnostics(
+            client,
+            py_file,
+            relative_path="sample.py",
+            wait_seconds=0.1,
+            expected_version=3,
+        )
+
+    # 3. Multiple consecutive edits: delayed v1 is ignored, fresh v2 is returned.
+    class _SeqClient:
+        def __init__(self) -> None:
+            self.diagnostics: dict[str, list[dict[str, object]]] = {}
+            self.diagnostic_versions: dict[str, int | None] = {}
+            self._version = 0
+
+        async def sync_document(self, path: Path, text: str) -> int:
+            self._version += 1
+            key = str(path.resolve(strict=False))
+            # Simulate delayed stale notification from version 1 when on version 2.
+            if self._version == 2:
+                self.diagnostics[key] = [{"severity": 1, "message": "stale v1"}]
+                self.diagnostic_versions[key] = 1
+
+                async def _publish_fresh() -> None:
+                    await asyncio.sleep(0.05)
+                    self.diagnostics[key] = []
+                    self.diagnostic_versions[key] = 2
+
+                asyncio.create_task(_publish_fresh())
+            else:
+                self.diagnostics[key] = [{"severity": 1, "message": "v1 type error"}]
+                self.diagnostic_versions[key] = self._version
+            return self._version
+
+        def get_diagnostics(self, path: Path) -> list[dict[str, object]]:
+            return list(self.diagnostics.get(str(path.resolve(strict=False)), []))
+
+        def get_document_version(self, _path: Path) -> int:
+            return self._version
+
+    class _Mgr(LspClientManager):
+        def __init__(self, inner: object) -> None:
+            super().__init__()
+            self._inner = inner
+
+        async def get_client(self, **_kwargs: object) -> object:  # type: ignore[override]
+            return self._inner
+
+    seq_mgr = _Mgr(_SeqClient())
+    s1 = await collect_post_edit_diagnostics(
+        workspace_root=ws,
+        relative_paths=["sample.py"],
+        client_manager=seq_mgr,
+        language_servers={"python": spec},
+        permissions=PermissionsConfig(),
+        diagnostics_wait_seconds=0.5,
+    )
+    assert "v1 type error" in s1
+    assert "freshness not guaranteed" not in s1
+
+    py_file.write_text("x: int = 1\n", encoding="utf-8")
+    s2 = await collect_post_edit_diagnostics(
+        workspace_root=ws,
+        relative_paths=["sample.py"],
+        client_manager=seq_mgr,
+        language_servers={"python": spec},
+        permissions=PermissionsConfig(),
+        diagnostics_wait_seconds=0.5,
+    )
+    assert "no issues reported." in s2
+    assert "stale v1" not in s2
+
+    # 4. Unversioned publishDiagnostics accepted with explicit honesty note.
+    class _UnversionedClient:
+        def __init__(self) -> None:
+            self.diagnostics: dict[str, list[dict[str, object]]] = {}
+            self.diagnostic_versions: dict[str, int | None] = {}
+
+        async def sync_document(self, path: Path, _text: str) -> int:
+            key = str(path.resolve(strict=False))
+            self.diagnostics[key] = []
+            self.diagnostic_versions[key] = None
+            return 1
+
+        def get_diagnostics(self, path: Path) -> list[dict[str, object]]:
+            return list(self.diagnostics.get(str(path.resolve(strict=False)), []))
+
+    s_unver = await collect_post_edit_diagnostics(
+        workspace_root=ws,
+        relative_paths=["sample.py"],
+        client_manager=_Mgr(_UnversionedClient()),
+        language_servers={"python": spec},
+        permissions=PermissionsConfig(),
+        diagnostics_wait_seconds=0.2,
+    )
+    assert "no issues reported." in s_unver
+    assert "unversioned LSP response; freshness not guaranteed" in s_unver

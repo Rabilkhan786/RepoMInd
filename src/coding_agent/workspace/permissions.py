@@ -28,6 +28,7 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
         "glob",
         "grep",
         "read_file",
+        "read_tool_output",
         "get_workspace_info",
         "get_diagnostics",
         "find_definition",
@@ -42,6 +43,12 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset(
 PLAN_EXTRA_TOOLS: frozenset[str] = frozenset({"write_todos"})
 MUTATING_FILE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file", "apply_patch"})
 COMMAND_TOOLS: frozenset[str] = frozenset({"run_command"})
+DISALLOWED_SHELL_EXECUTABLES: frozenset[str] = frozenset(
+    {"sh", "bash", "zsh", "cmd", "powershell", "pwsh"}
+)
+DISALLOWED_COMMAND_LAUNCHERS: frozenset[str] = frozenset(
+    {"env", "xargs", "nohup", "sudo", "timeout", "stdbuf", "exec", "setsid", "nice"}
+)
 
 MODE_ALLOWLISTS: dict[AgentMode, frozenset[str]] = {
     "ask": READ_ONLY_TOOLS,
@@ -256,6 +263,57 @@ class PermissionPolicy:
             )
 
         if tool_name in COMMAND_TOOLS:
+            action = str(arguments.get("action") or "run").strip().lower()
+            if self.config.command_policy == "deny":
+                return PolicyEvaluation(
+                    decision="deny",
+                    reason="Command execution policy is 'deny'.",
+                    arguments_hash=args_hash,
+                )
+            if action in {"status", "stop"}:
+                return PolicyEvaluation(
+                    decision="allow",
+                    reason=f"Managed process action '{action}' is scoped to session ownership.",
+                    arguments_hash=args_hash,
+                )
+            raw_cmd = arguments.get("command")
+            stem = ""
+            if isinstance(raw_cmd, (list, tuple)) and raw_cmd:
+                exe_name = PurePosixPath(str(raw_cmd[0]).replace("\\", "/")).name.lower()
+                stem = exe_name[:-4] if exe_name.endswith(".exe") else exe_name
+            if stem in DISALLOWED_SHELL_EXECUTABLES or stem in DISALLOWED_COMMAND_LAUNCHERS:
+                return PolicyEvaluation(
+                    decision="deny",
+                    reason=(
+                        f"Shell executable '{stem}' is disallowed; pass a direct executable array."
+                    ),
+                    arguments_hash=args_hash,
+                )
+            if self.config.command_policy == "deny":
+                return PolicyEvaluation(
+                    decision="deny",
+                    reason="Command execution policy is 'deny'.",
+                    arguments_hash=args_hash,
+                )
+            allowed_stems = (
+                {
+                    (e.lower()[:-4] if e.lower().endswith(".exe") else e.lower())
+                    for item in self.config.allowed_executables
+                    if item.strip()
+                    for e in (PurePosixPath(item.replace("\\", "/")).name,)
+                }
+                - DISALLOWED_SHELL_EXECUTABLES
+                - DISALLOWED_COMMAND_LAUNCHERS
+            )
+            if stem and stem not in allowed_stems:
+                return PolicyEvaluation(
+                    decision="ask",
+                    reason=(
+                        f"Executable '{stem}' is outside the pre-approved allowlist; "
+                        "explicit developer approval is required."
+                    ),
+                    arguments_hash=args_hash,
+                )
             return PolicyEvaluation(
                 decision=self.config.command_policy,
                 reason=f"Command execution policy is '{self.config.command_policy}'.",

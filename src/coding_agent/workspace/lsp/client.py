@@ -116,6 +116,7 @@ class LspClient:
         self._next_id = 1
         self._doc_versions: dict[str, int] = {}
         self.diagnostics: dict[str, list[dict[str, Any]]] = {}
+        self.diagnostic_versions: dict[str, int | None] = {}
         self.capabilities: dict[str, Any] = {}
         self.position_encoding: str = "utf-16"
 
@@ -286,7 +287,23 @@ class LspClient:
                     uri = params.get("uri")
                     if isinstance(uri, str):
                         norm_key = str(uri_to_path(uri)) if uri.startswith("file:") else uri
+                        raw_version = params.get("version")
+                        pub_version = (
+                            raw_version
+                            if isinstance(raw_version, int) and not isinstance(raw_version, bool)
+                            else None
+                        )
+                        expected_version = self._doc_versions.get(uri)
+                        if expected_version is None and uri.startswith("file:"):
+                            expected_version = self._doc_versions.get(path_to_uri(Path(norm_key)))
+                        if (
+                            pub_version is not None
+                            and expected_version is not None
+                            and pub_version < expected_version
+                        ):
+                            continue
                         self.diagnostics[norm_key] = list(params.get("diagnostics", []))
+                        self.diagnostic_versions[norm_key] = pub_version
         except (
             asyncio.IncompleteReadError,
             json.JSONDecodeError,
@@ -362,13 +379,13 @@ class LspClient:
         )
         return uri
 
-    async def sync_document(self, file_path: Path, text: str) -> None:
+    async def sync_document(self, file_path: Path, text: str) -> int:
         """Open an unopened document once, or send ``didChange`` for an open one."""
         uri = path_to_uri(self._assert_allowed_file(file_path))
         if uri not in self._doc_versions:
             await self.did_open(file_path, text)
-        else:
-            await self.did_change(file_path, text)
+            return 1
+        return await self.did_change(file_path, text)
 
     async def did_change(self, file_path: Path, text: str) -> int:
         """Synchronize updated full document text and increment its LSP version."""
@@ -415,6 +432,14 @@ class LspClient:
                 "context": {"includeDeclaration": include_declaration},
             },
         )
+
+    def get_document_version(self, file_path: Path) -> int | None:
+        """Return the latest synchronized document version for ``file_path``."""
+        return self._doc_versions.get(path_to_uri(file_path.resolve(strict=False)))
+
+    def get_diagnostic_version(self, file_path: Path) -> int | None:
+        """Return the version reported with the cached diagnostics for ``file_path``."""
+        return self.diagnostic_versions.get(str(file_path.resolve(strict=False)))
 
     def get_diagnostics(self, file_path: Path) -> list[dict[str, Any]]:
         """Return the latest diagnostics published for ``file_path``."""

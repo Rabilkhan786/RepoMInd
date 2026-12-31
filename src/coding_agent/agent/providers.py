@@ -20,8 +20,11 @@ _SUPPORTED_PROVIDERS: dict[str, tuple[str, str]] = {
     "google_genai": ("google_genai", "gemini"),
     "groq": ("groq", "groq_api_key"),
     "ollama": ("ollama", "none"),
+    "ollama-cloud": ("openai", "ollama_api_key"),
     "openrouter": ("openai", "openrouter_api_key"),
 }
+
+OLLAMA_CLOUD_BASE_URL = "https://ollama.com/v1"
 
 
 class ProviderError(RuntimeError):
@@ -83,6 +86,9 @@ def create_chat_model(model_config: ModelConfig, secrets: SecretSettings) -> Bas
     if provider == "openrouter":
         kwargs["api_key"] = api_key
         kwargs["base_url"] = "https://openrouter.ai/api/v1"
+    elif provider == "ollama-cloud":
+        kwargs["api_key"] = api_key
+        kwargs["base_url"] = OLLAMA_CLOUD_BASE_URL
     elif api_key is not None:
         kwargs["api_key"] = api_key
 

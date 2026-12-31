@@ -18,6 +18,7 @@ EXPECTED_17_CAPABILITIES = frozenset(
         "glob",
         "grep",
         "read_file",
+        "read_tool_output",
         "write_file",
         "edit_file",
         "apply_patch",
@@ -68,7 +69,7 @@ def test_fixed_17_capability_contract_and_five_layers_exist() -> None:
     """Verify exact 17 capability contract and all 5 OpenCode layer packages."""
     build_caps = MODE_ALLOWLISTS["build"] - {"get_workspace_info"}
     assert build_caps == EXPECTED_17_CAPABILITIES
-    assert len(build_caps) == 17
+    assert len(build_caps) == 18
 
     pkg_root = PROJECT_ROOT / "src" / "coding_agent"
     assert (pkg_root / "cli.py").is_file()
