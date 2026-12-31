@@ -120,7 +120,7 @@ All 5 live security checks passed (`project_escalation_blocked`, `unknown_exe_re
 | **CASE-04** | `pytest-dev/iniconfig` (`3ea727e`) | Clean snapshot | `ok=False` (`rc=2`) | Invalid baseline | `16`/`17` | `217,563` | `90.34s` | Baseline pytest collection failed (`rc=2`) |
 | **CASE-05** | `pallets/itsdangerous` (`672971d`) | Clean snapshot (`ask`) | `ok=True` | Blocked (`429`) | `1`/`1` | `2,754` | `112.52s` | Gemini free-tier daily quota (`500/day`) |
 
-*(Docker live background verification is blocked while the Docker Desktop daemon is stopped; `opencode`/`freebuff` are not installed locally; paid providers were skipped under `$0` budget.)*
+*(Docker live sync + background verification **PASS** on Docker `29.9.3` / `python:3.12-alpine`: `.env` excluded, `:ro` writes blocked, `--network none` blocked, live redacted `stdout`/`stderr` OK, cross-session isolation OK, controlled stop + natural exit OK, zero orphan containers. `opencode`/`freebuff` are not installed locally; paid providers were skipped under `$0` budget.)*
 
 ## Documentation
 
